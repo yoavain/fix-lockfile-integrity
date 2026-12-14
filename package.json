@@ -13,7 +13,7 @@
         "prebuild": "npm run test",
         "build": "npm run build:no-test",
         "build:no-test": "npm run tsc && npm run add-shebang && npm run package",
-        "build:no-test:ci": "npm run tsc && npm run add-shebang && del package-lock.json && npm prune --production && npm shrinkwrap && npm run package",
+        "build:no-test:ci": "npm run tsc && npm run add-shebang && npm pkg delete devDependencies && npm prune && npm shrinkwrap && npm run package",
         "test": "npm run eslint && npm run type-check && npm run jest",
         "eslint": "eslint --cache --cache-location ./.eslint-cache/ --cache-strategy content src/ test/",
         "eslint:fix": "npm run eslint -- --fix",
@@ -53,7 +53,8 @@
         "npm": ">=9"
     },
     "files": [
-        "dist/**"
+        "dist/**",
+        "npm-shrinkwrap.json"
     ],
     "bugs": {
         "url": "https://github.com/yoavain/fix-lockfile-integrity/issues"
