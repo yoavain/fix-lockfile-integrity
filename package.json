@@ -95,7 +95,7 @@
     },
     "overrides": {
         "@istanbuljs/load-nyc-config": {
-            "js-yaml": "5.5.1"
+            "js-yaml": "5.6.0"
         }
     },
     "lint-staged": {
