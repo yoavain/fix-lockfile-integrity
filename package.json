@@ -62,7 +62,7 @@
     "homepage": "https://github.com/yoavain/fix-lockfile-integrity#readme",
     "devDependencies": {
         "@eslint/js": "10.0.1",
-        "@tsconfig/node22": "22.0.7",
+        "@tsconfig/node22": "22.0.8",
         "@types/jest": "30.0.0",
         "@types/node": "26.6.12",
         "@typescript-eslint/eslint-plugin": "8.72.2",
