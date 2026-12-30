@@ -64,6 +64,40 @@ const LOCKFILE_V2_WORKSPACE_LINK = {
     }
 };
 
+// npm v1 format (also the "dependencies" section of v2) records an alias in "version", and holds no "name"
+const LOCKFILE_V1_ALIAS_PACKAGE = {
+    aliasName: {
+        version: "npm:packageName@1.0.0",
+        resolved: "https://registry.npmjs.org/packageName/-/packageName-1.0.0.tgz",
+        integrity: SHA1
+    }
+};
+const LOCKFILE_V1_SCOPED_ALIAS_PACKAGE = {
+    aliasName: {
+        version: "npm:@scopeName/packageName@1.0.0",
+        resolved: "https://registry.npmjs.org/@scopeName/packageName/-/packageName-1.0.0.tgz",
+        integrity: SHA1
+    }
+};
+
+// npm v2/v3 "packages" section records the registry package of an alias in "name"
+const LOCKFILE_V2_ALIAS_PACKAGE = {
+    "node_modules/aliasName": {
+        name: "packageName",
+        version: "1.0.0",
+        resolved: "https://registry.npmjs.org/packageName/-/packageName-1.0.0.tgz",
+        integrity: SHA1
+    }
+};
+const LOCKFILE_V2_SCOPED_ALIAS_PACKAGE = {
+    "node_modules/aliasName": {
+        name: "@scopeName/packageName",
+        version: "1.0.0",
+        resolved: "https://registry.npmjs.org/@scopeName/packageName/-/packageName-1.0.0.tgz",
+        integrity: SHA1
+    }
+};
+
 describe("Test fix lockfile integrity", () => {
     describe("Test registry parsing from resolved field", () => {
         it("Test simple package name", () => {
@@ -271,6 +305,55 @@ describe("Test fix lockfile integrity", () => {
 
             expect(result).toEqual(FixLockFileResult.FILE_FIXED);
             expect(global.fetch).toHaveBeenCalledTimes(1);
+            const expectedJsonString = jsonString.replace(SHA1, SHA512);
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", expectedJsonString, "utf8");
+        });
+
+        it.each([
+            ["version 1 - alias", LOCKFILE_V1_ALIAS_PACKAGE, "https://registry.npmjs.org/packageName/1.0.0"],
+            ["version 1 - scoped alias", LOCKFILE_V1_SCOPED_ALIAS_PACKAGE, "https://registry.npmjs.org/@scopeName/packageName/1.0.0"],
+            ["version 2 - alias", LOCKFILE_V2_ALIAS_PACKAGE, "https://registry.npmjs.org/packageName/1.0.0"],
+            ["version 2 - scoped alias", LOCKFILE_V2_SCOPED_ALIAS_PACKAGE, "https://registry.npmjs.org/@scopeName/packageName/1.0.0"]
+        ])("Should handle lock file %s", async (_description, lockFile, expectedUrl) => {
+            const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.FILE_FIXED);
+            expect(global.fetch).toHaveBeenCalledTimes(1);
+            expect(global.fetch).toHaveBeenCalledWith(new URL(expectedUrl), expect.anything());
+            const expectedJsonString = jsonString.replace(SHA1, SHA512);
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", expectedJsonString, "utf8");
+        });
+
+        it.each([
+            ["name", "//evil.example", { "node_modules/aliasName": { name: "//evil.example", version: "1.0.0" } }],
+            ["name with a scheme", "https://evil.example", { "node_modules/aliasName": { name: "https://evil.example", version: "1.0.0" } }],
+            ["alias version", "//evil.example", { aliasName: { version: "npm://evil.example@1.0.0" } }],
+            ["key", "//evil.example", { "//evil.example": { version: "1.0.0" } }]
+        ])("Should not send a request to another host - crafted %s", async (_description, craftedName, lockFile) => {
+            const [key, entry] = Object.entries(lockFile)[0];
+            const resolved: string = `https://registry.npmjs.org/${craftedName}/-/x-1.0.0.tgz`;
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify({ [key]: { ...entry, resolved, integrity: SHA1 } }));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            await fixLockFile("fileLocation");
+
+            const requestedHosts = jest.mocked(global.fetch).mock.calls.map(([url]) => (url as URL).host);
+            expect(requestedHosts).toEqual(["registry.npmjs.org"]);
+        });
+
+        it("Should skip null values in the lock file", async () => {
+            const lockFile = { packages: { "": { name: "demo", license: null }, ...LOCKFILE_V2_SIMPLE_PACKAGE } };
+            const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.FILE_FIXED);
             const expectedJsonString = jsonString.replace(SHA1, SHA512);
             expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", expectedJsonString, "utf8");
         });

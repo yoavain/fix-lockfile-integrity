@@ -10,6 +10,7 @@ import { isRegistrySupported } from "./registries";
 
 const MAX_CONCURRENT_PROMISES: number = 4;
 const MODE_MODULES_PREFIX: string = "node_modules/";
+const ALIAS_PREFIX: string = "npm:";
 
 
 // Prettier config
@@ -21,7 +22,8 @@ const prettierInitialConfig: prettier.Options = {
 type NPMJS_METADATA_PARTIAL = { dist: { integrity: string } };
 
 export const formHashApiUrl = (registry: URL, packageName: string, packageVersion: string) => {
-    const integrityUrlPath: string = [packageName, packageVersion].join("/");
+    // The lock file controls the name. The "./" prefix keeps a name such as "//host" or "https://host" from replacing the registry host
+    const integrityUrlPath: string = `./${packageName}/${packageVersion}`;
     return new URL(integrityUrlPath, registry);
 };
 
@@ -75,6 +77,23 @@ const parsePackageName = (key: string): string => {
     return index >= 0 ? key.substring(index + MODE_MODULES_PREFIX.length) : key;
 };
 
+/**
+ * Finds the registry name and version of a lock file entry. For an aliased package, the key holds the alias and not the registry name:
+ * - The "packages" section (v2/v3) holds the registry name in "name"
+ * - The "dependencies" section (v1/v2) holds both in "version", e.g. "npm:string-width@4.2.3"
+ *
+ * @param key       key of the lock file entry
+ * @param node      lock file entry
+ */
+const parsePackage = (key: string, node: { name?: string, version: string }): { packageName: string, packageVersion: string } => {
+    if (node.version.startsWith(ALIAS_PREFIX)) {
+        const spec: string = node.version.substring(ALIAS_PREFIX.length);
+        const separatorIndex: number = spec.lastIndexOf("@");
+        return { packageName: spec.substring(0, separatorIndex), packageVersion: spec.substring(separatorIndex + 1) };
+    }
+    return { packageName: node.name || parsePackageName(key), packageVersion: node.version };
+};
+
 export const parseRegistryWithPath = (url: URL, packageName: string): URL => {
     const registryUrl: URL = new URL(url.href);
     const index = registryUrl.pathname.indexOf(`/${packageName}/`);
@@ -125,7 +144,7 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
         let resolvedUrl: URL;
         // A workspace link entry holds a relative path in "resolved" and holds no integrity.
         // Therefore the tool parses the URL only for an entry that needs a fix
-        if (node.resolved && node.integrity?.startsWith("sha1-")) {
+        if (node?.resolved && node.integrity?.startsWith("sha1-")) {
             try {
                 resolvedUrl = new URL(node.resolved);
             }
@@ -134,9 +153,8 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
             }
         }
         if (node && node.version && resolvedUrl && node.integrity?.startsWith("sha1-") && isRegistrySupported(resolvedUrl)) {
-            const packageName: string = parsePackageName(this.key);
+            const { packageName, packageVersion } = parsePackage(this.key, node);
             const registry: URL = parseRegistryWithPath(resolvedUrl, packageName);
-            const packageVersion: string = node.version;
             const oldIntegrity: string = node.integrity;
 
             if (!hashesFound.has(oldIntegrity)) {
