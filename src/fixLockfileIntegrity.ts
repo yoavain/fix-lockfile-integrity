@@ -20,6 +20,9 @@ const prettierInitialConfig: prettier.Options = {
     printWidth: 0 // to always have new lines
 };
 
+// A package that can hold the sha1 of a lock file entry
+type Candidate = { registry: URL, packageName: string, packageVersion: string };
+
 type NPMJS_METADATA_PARTIAL = { dist: { integrity: string, shasum?: string } };
 
 export const formHashApiUrl = (registry: URL, packageName: string, packageVersion: string) => {
@@ -29,6 +32,13 @@ export const formHashApiUrl = (registry: URL, packageName: string, packageVersio
     const integrityUrlPath: string = `./${packageName}/${encodeURIComponent(packageVersion)}`;
     return new URL(integrityUrlPath, registry);
 };
+
+export class IntegrityMismatchError extends Error {
+    constructor(url: URL) {
+        super(`The sha1 of the lock file does not match the registry: ${url.toString()}`);
+        this.name = "IntegrityMismatchError";
+    }
+}
 
 /**
  * Checks a sha1 integrity (base64) against the shasum of the registry (hex)
@@ -49,6 +59,7 @@ const isSameSha1 = (integrity: string, shasum: string): boolean => {
  * @param packageName       package name
  * @param packageVersion    package version
  * @param oldIntegrity      sha1 integrity from the lock file. When given, the registry must hold the same sha1
+ * @throws IntegrityMismatchError when the registry holds another sha1
  */
 export const getIntegrity = async (
     registry: URL,
@@ -90,12 +101,11 @@ export const getIntegrity = async (
     if (oldIntegrity) {
         const shasum: unknown = body.dist.shasum;
         if (typeof shasum !== "string" || !shasum) {
-            logger.warn(`${pc.red("Skipping. Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
+            logger.warn(`${pc.red("Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
             return undefined;
         }
         if (!isSameSha1(oldIntegrity, shasum)) {
-            logger.warn(`${pc.red("Skipping. The sha1 of the lock file does not match the registry:")} ${pc.blue(url.toString())}`);
-            return undefined;
+            throw new IntegrityMismatchError(url);
         }
     }
     return integrity;
@@ -133,9 +143,79 @@ export const parseRegistryWithPath = (url: URL, packageName: string): URL => {
     return registryUrl;
 };
 
+/**
+ * Finds the sha1 entries of a lock file. Entries can share a sha1 and use different registries, so each sha1 holds all its candidates
+ *
+ * @param lockFile      parsed lock file
+ */
+const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate>> => {
+    const candidatesBySha1: Map<string, Map<string, Candidate>> = new Map<string, Map<string, Candidate>>();
+    const insecureHosts: Set<string> = new Set<string>();
+    traverse(lockFile).forEach(function(node) {
+        // A workspace link entry holds a relative path in "resolved" and holds no integrity.
+        // Therefore the tool parses the URL only for an entry that needs a fix
+        if (!node?.resolved || !node.version || !node.integrity?.startsWith(SHA1_PREFIX)) {
+            return;
+        }
+        let resolvedUrl: URL;
+        try {
+            resolvedUrl = new URL(node.resolved);
+        }
+        catch (e) {
+            logger.warn(`${pc.red("Resolved URL")} ${pc.blue(node.resolved)} is not a valid URL`);
+            return;
+        }
+        if (!isRegistrySupported(resolvedUrl)) {
+            return;
+        }
+
+        const { packageName, packageVersion } = parsePackage(this.key, node);
+        const registry: URL = upgradeToHttps(parseRegistryWithPath(resolvedUrl, packageName));
+        if (registry.protocol === "http:" && !insecureHosts.has(registry.host)) {
+            insecureHosts.add(registry.host);
+            logger.warn(`${pc.red("Fetching integrity over insecure HTTP from registry:")} ${pc.blue(registry.host)}`);
+        }
+
+        const candidates: Map<string, Candidate> = candidatesBySha1.get(node.integrity) ?? new Map<string, Candidate>();
+        candidates.set(formHashApiUrl(registry, packageName, packageVersion).href, { registry, packageName, packageVersion });
+        candidatesBySha1.set(node.integrity, candidates);
+    });
+    return candidatesBySha1;
+};
+
+/**
+ * Asks the candidates of a sha1 one by one, until a registry verifies the sha1
+ *
+ * @param oldIntegrity      sha1 integrity from the lock file
+ * @param candidates        candidates for the sha1
+ */
+const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<Candidate>): Promise<{ newIntegrity?: string, isMismatch: boolean }> => {
+    const mismatches: Array<string> = [];
+    for (const { registry, packageName, packageVersion } of candidates) {
+        try {
+            const newIntegrity: string | undefined = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
+            if (newIntegrity) {
+                mismatches.forEach((message: string) => logger.warn(pc.red(message)));
+                return { newIntegrity, isMismatch: false };
+            }
+        }
+        catch (error) {
+            if (!(error instanceof IntegrityMismatchError)) {
+                throw error;
+            }
+            mismatches.push(error.message);
+        }
+    }
+    // A mismatch can mean a tampered package. Therefore it is an error, and the quiet mode does not hide it
+    mismatches.forEach((message: string) => logger.error(pc.red(message)));
+    return { isMismatch: mismatches.length > 0 };
+};
+
 export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFileResult> => {
     const integrityPairsMap: Record<string, string> = {};
     let dirtyCount: number = 0;
+    let skippedCount: number = 0;
+    let hasMismatch: boolean = false;
 
     // Read lock file
     let jsonString: string;
@@ -167,48 +247,23 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
 
     // Collect
     const limit = pLimit(MAX_CONCURRENT_PROMISES);
-    let promises: Array<Promise<void>> = [];
-    let hashesFound: Set<string> = new Set<string>();
-    const insecureHosts: Set<string> = new Set<string>();
-    traverse(lockFile).forEach(function(node) {
-        let resolvedUrl: URL;
-        // A workspace link entry holds a relative path in "resolved" and holds no integrity.
-        // Therefore the tool parses the URL only for an entry that needs a fix
-        if (node?.resolved && node.integrity?.startsWith("sha1-")) {
-            try {
-                resolvedUrl = new URL(node.resolved);
-            }
-            catch (e) {
-                logger.warn(`${pc.red("Resolved URL")} ${pc.blue(node.resolved)} is not a valid URL`);
-            }
+    const candidatesBySha1: Map<string, Map<string, Candidate>> = collectCandidates(lockFile);
+    await Promise.all([...candidatesBySha1].map(([oldIntegrity, candidates]) => limit(async () => {
+        const { newIntegrity, isMismatch } = await findVerifiedIntegrity(oldIntegrity, candidates.values());
+        if (newIntegrity) {
+            integrityPairsMap[oldIntegrity] = newIntegrity;
         }
-        if (node && node.version && resolvedUrl && node.integrity?.startsWith("sha1-") && isRegistrySupported(resolvedUrl)) {
-            const { packageName, packageVersion } = parsePackage(this.key, node);
-            const registry: URL = upgradeToHttps(parseRegistryWithPath(resolvedUrl, packageName));
-            if (registry.protocol === "http:" && !insecureHosts.has(registry.host)) {
-                insecureHosts.add(registry.host);
-                logger.warn(`${pc.red("Fetching integrity over insecure HTTP from registry:")} ${pc.blue(registry.host)}`);
-            }
-            const oldIntegrity: string = node.integrity;
-
-            if (!hashesFound.has(oldIntegrity)) {
-                hashesFound.add(oldIntegrity);
-                promises.push(limit(async () => {
-                    const newIntegrity = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
-                    if (newIntegrity) {
-                        integrityPairsMap[oldIntegrity] = newIntegrity;
-                    }
-                }));
-            }
-        }
-    });
-    await Promise.all(promises);
+        hasMismatch ||= isMismatch;
+    })));
 
     // Replace
     traverse(lockFile).forEach(function(node) {
         if (node && node.version && node.integrity && integrityPairsMap[node.integrity]) {
             node.integrity = integrityPairsMap[node.integrity];
             ++dirtyCount;
+        }
+        else if (node && node.version && candidatesBySha1.has(node.integrity)) {
+            ++skippedCount;
         }
     });
 
@@ -223,10 +278,18 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
             return FixLockFileResult.FILE_WRITE_ERROR;
         }
         logger.info(`${pc.green("Overwriting lock file")} ${pc.blue(lockFileLocation)} with ${pc.red(dirtyCount)} integrity ${dirtyCount > 1 ? "fixes" : "fix"}`);
-        return FixLockFileResult.FILE_FIXED;
     }
-    else {
+    else if (!skippedCount) {
         logger.info(`${pc.green("No change needed for lock file")} ${pc.blue(lockFileLocation)}`);
-        return FixLockFileResult.FILE_NOT_CHANGED;
     }
+
+    if (skippedCount) {
+        const message: string = `${pc.red(`Skipped ${skippedCount} ${skippedCount > 1 ? "entries" : "entry"} with an unverified sha1 in lock file`)} ${pc.blue(lockFileLocation)}`;
+        if (hasMismatch) {
+            logger.error(message);
+            return FixLockFileResult.INTEGRITY_MISMATCH_ERROR;
+        }
+        logger.warn(message);
+    }
+    return dirtyCount ? FixLockFileResult.FILE_FIXED : FixLockFileResult.FILE_NOT_CHANGED;
 };

@@ -190,6 +190,26 @@ describe("Test main logic", () => {
         expect(fixLockfileIntegrity.fixLockFile).toHaveBeenCalledWith("explicitFile");
     });
 
+    it.each([
+        ["explicit files", { includeFiles: ["file1", "file2"] }],
+        ["lookup paths", { includePaths: ["path1", "path2"], includeWorkspaces: false, lockFileNames: ["package-lock.json"] }]
+    ])("Test integrity mismatch - handles all %s and then fails", async (_description, userConfig) => {
+        jest.spyOn(cli, "parseCliOptions").mockReturnValue({
+            file: undefined,
+            config: undefined,
+            quiet: true,
+            verbose: false
+        });
+        jest.spyOn(config, "getConfig").mockResolvedValue(userConfig);
+        jest.spyOn(fixLockfileIntegrity, "fixLockFile")
+            .mockResolvedValueOnce(FixLockFileResult.INTEGRITY_MISMATCH_ERROR)
+            .mockResolvedValueOnce(FixLockFileResult.FILE_FIXED);
+
+        await expect(main()).rejects.toThrow(/^Integrity mismatch in .*1/);
+
+        expect(fixLockfileIntegrity.fixLockFile).toHaveBeenCalledTimes(2);
+    });
+
     it("Test lookup paths flow - all errors", async () => {
         jest.spyOn(cli, "parseCliOptions").mockReturnValue({
             file: undefined,

@@ -354,13 +354,59 @@ describe("Test fix lockfile integrity", () => {
             } as unknown as Response);
             jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE));
             jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
-            jest.spyOn(logger, "warn").mockImplementation(() => {});
+            jest.spyOn(logger, "error").mockImplementation(() => {});
+            jest.spyOn(logger, "info").mockImplementation(() => {});
 
             const result: FixLockFileResult = await fixLockFile("fileLocation");
 
-            expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
+            expect(result).toEqual(FixLockFileResult.INTEGRITY_MISMATCH_ERROR);
             expect(fsPromises.writeFile).not.toHaveBeenCalled();
-            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("does not match"));
+            expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("does not match"));
+            expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("Skipped 1 entry"));
+            expect(logger.info).not.toHaveBeenCalled();
+        });
+
+        it("Should fix the other entries when one SHA1 does not match the registry", async () => {
+            const badSha1: string = "sha1-otherHash";
+            const lockFile = {
+                ...LOCKFILE_V2_SIMPLE_PACKAGE,
+                "node_modules/other": { version: "1.0.0", resolved: "https://registry.npmjs.org/other/-/other-1.0.0.tgz", integrity: badSha1 }
+            };
+            const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.INTEGRITY_MISMATCH_ERROR);
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(SHA1, SHA512), "utf8");
+        });
+
+        it.each([
+            ["returns no SHA1", undefined],
+            ["returns another SHA1", "0".repeat(40)]
+        ])("Should ask the next registry for the same SHA1 when the first registry %s", async (_description, shasum) => {
+            const entry = (host: string) => ({ version: "1.0.0", resolved: `https://${host}/packageName/-/packageName-1.0.0.tgz`, integrity: SHA1 });
+            const lockFile = { "node_modules/packageName": entry("mirror.company.com"), "node_modules/a/node_modules/packageName": entry("registry.npmjs.org") };
+            const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
+            jest.mocked(global.fetch).mockImplementation(async (url) => ({
+                status: 200,
+                json: async () => ({ dist: { integrity: SHA512, shasum: (url as URL).host === "mirror.company.com" ? shasum : SHASUM } })
+            }) as unknown as Response);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            setRegistriesConfiguration(false, [new URL("https://mirror.company.com")]);
+
+            let result: FixLockFileResult;
+            try {
+                result = await fixLockFile("fileLocation");
+            }
+            finally {
+                setRegistriesConfiguration(false);
+            }
+
+            expect(result).toEqual(FixLockFileResult.FILE_FIXED);
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(new RegExp(SHA1, "g"), SHA512), "utf8");
         });
 
         it.each([
@@ -381,6 +427,8 @@ describe("Test fix lockfile integrity", () => {
             expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
             expect(fsPromises.writeFile).not.toHaveBeenCalled();
             expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Unable to verify"));
+            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Skipped 1 entry"));
+            expect(console.info).not.toHaveBeenCalled();
         });
 
         it("Should request the hash over HTTPS when npmjs is resolved over HTTP", async () => {
