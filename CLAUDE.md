@@ -19,7 +19,7 @@ npm run jest:unit
 npm run jest:integration
 
 # Run a single test file
-npx jest path/to/test.ts
+npm run jest -- path/to/test.ts
 
 # Type checking only
 npm run type-check
@@ -53,15 +53,15 @@ Core flow (`src/main.ts`):
 4. Find lockfiles (`package-lock.json` or `npm-shrinkwrap.json`) in those paths
 5. Process each lockfile via `fixLockFile()` in `src/fixLockfileIntegrity.ts`
 
-A lookup path holding no lockfile throws; an explicit file (positional arg or `includeFiles`) skips workspace detection.
+An integrity mismatch throws only after all the lockfiles are processed. A lookup path holding no lockfile throws; an explicit file (positional arg or `includeFiles`) skips workspace detection.
 
 Key modules:
-- `src/fixLockfileIntegrity.ts` — Core logic: traverses lockfile JSON, finds SHA1 integrity entries, fetches SHA512 from registry API, rewrites file
+- `src/fixLockfileIntegrity.ts` — Core logic: traverses lockfile JSON, finds SHA1 integrity entries, verifies them against the registry API, replaces them with SHA512, rewrites file
 - `src/cli.ts` — CLI parsing via `util.parseArgs` with `strict: true`, so an unknown option throws
 - `src/config.ts` — lilconfig loader; merges the user config over `defaultFixLockFileIntegrityConfig`
 - `src/workspaces.ts` — Detects monorepo workspace folders (npm/yarn `workspaces`, then legacy `lerna.json` `packages`); returns only folders that hold a lockfile
 - `src/jsonUtils.ts` — Detects and preserves original JSON formatting (indent style, EOL)
-- `src/registries.ts` — Manages allowed registries (default: registry.npmjs.org)
+- `src/registries.ts` — Manages allowed registries (default: registry.npmjs.org) and upgrades a registry URL to HTTPS
 - `src/logger.ts` — Shared logger respecting `--verbose`/`--quiet` flags
 - `src/consts.ts` — Default config and default prettier options
 - `src/types.ts` — Shared types; `FixLockFileResult` enum for operation outcomes
