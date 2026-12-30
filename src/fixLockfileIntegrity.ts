@@ -13,6 +13,7 @@ const MODE_MODULES_PREFIX: string = "node_modules/";
 const ALIAS_PREFIX: string = "npm:";
 const SHA1_PREFIX: string = "sha1-";
 const SHA512_PREFIX: string = "sha512-";
+const SINGLE_SHA512: RegExp = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
 const UNVERIFIABLE_PREFIXES: Array<string> = ["sha384-", "sha256-"]; // stronger than sha1, and the registry does not return them
 
 
@@ -152,8 +153,9 @@ export const getIntegrity = async (
         return undefined;
     }
 
-    const integrity: string = body?.dist?.integrity;
-    if (!integrity?.startsWith("sha512")) {
+    // npm accepts a package that matches any sha512 of an entry. Therefore a second hash from the registry must not reach the lock file
+    const integrity: unknown = body?.dist?.integrity;
+    if (typeof integrity !== "string" || !SINGLE_SHA512.test(integrity)) {
         logger.warn(`${pc.red("Unable to retrieve sha512 from API response:")} ${pc.blue(url.toString())}`);
         return undefined;
     }
@@ -266,7 +268,7 @@ const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<
     for (const { registry, packageName, packageVersion } of candidates) {
         try {
             const integrity: string | undefined = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
-            if (newIntegrity && integrity && !isSameSha512(newIntegrity, integrity)) {
+            if (newIntegrity && integrity && newIntegrity !== integrity) {
                 isConflict = true;
                 logger.error(`${pc.red("The registries hold different sha512 values for the same sha1:")} ${pc.blue(`${packageName}@${packageVersion}`)}`);
             }

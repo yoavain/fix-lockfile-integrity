@@ -618,6 +618,24 @@ describe("Test fix lockfile integrity", () => {
             expect(fsPromises.writeFile).not.toHaveBeenCalled();
         });
 
+        it.each([
+            ["two SHA512 values", `${SHA512} sha512-otherHash`],
+            ["a SHA512 with an option", `${SHA512}?a`],
+            ["an empty SHA512", "sha512-"],
+            ["a value that is not a string", 123]
+        ])("Should not write a registry integrity that is not one SHA512 - %s", async (_description, integrity) => {
+            jest.mocked(global.fetch).mockResolvedValue({ status: 200, json: async () => ({ dist: { integrity, shasum: SHASUM } }) } as unknown as Response);
+            const lockFile = { packageName: { ...LOCKFILE_V1_SIMPLE_PACKAGE.packageName, integrity: `${SHA1} ${SHA512}` } };
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(lockFile));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
+            expect(console.warn).toHaveBeenCalledWith(expect.stringContaining("Unable to retrieve sha512"));
+        });
+
         it("Should not fix an entry when two registries return different SHA512 values", async () => {
             const entry = (host: string) => ({ version: "1.0.0", resolved: `https://${host}/packageName/-/packageName-1.0.0.tgz`, integrity: SHA1 });
             const lockFile = { "node_modules/packageName": entry("mirror.company.com"), "node_modules/a/node_modules/packageName": entry("registry.npmjs.org") };
