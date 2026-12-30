@@ -17,7 +17,7 @@
 
 ## Features
 - Reverts all `sha1` back to `sha512` which is more secure
-- Verifies the old `sha1` against the registry, and skips a package with a warning when they differ
+- Verifies the old `sha1` against the registry, and skips a package with a warning unless they match
 - Works with both package-lock.json and npm-shrinkwrap.json
 - Works with lockfile version 1, 2 & 3
 - Finds monorepo workspace folders automatically (npm, yarn, lerna), or works on configured paths

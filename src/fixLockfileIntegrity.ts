@@ -88,11 +88,12 @@ export const getIntegrity = async (
     }
 
     if (oldIntegrity) {
-        const shasum: string | undefined = body.dist.shasum;
-        if (!shasum) {
-            logger.warn(`${pc.red("Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
+        const shasum: unknown = body.dist.shasum;
+        if (typeof shasum !== "string" || !shasum) {
+            logger.warn(`${pc.red("Skipping. Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
+            return undefined;
         }
-        else if (!isSameSha1(oldIntegrity, shasum)) {
+        if (!isSameSha1(oldIntegrity, shasum)) {
             logger.warn(`${pc.red("Skipping. The sha1 of the lock file does not match the registry:")} ${pc.blue(url.toString())}`);
             return undefined;
         }

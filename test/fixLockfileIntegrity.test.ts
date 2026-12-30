@@ -363,10 +363,14 @@ describe("Test fix lockfile integrity", () => {
             expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("does not match"));
         });
 
-        it("Should fix an entry with a warning when the registry returns no SHA1", async () => {
+        it.each([
+            ["no SHA1", undefined],
+            ["an empty SHA1", ""],
+            ["a SHA1 that is not a string", 123]
+        ])("Should not fix an entry when the registry returns %s", async (_description, shasum) => {
             jest.mocked(global.fetch).mockResolvedValue({
                 status: 200,
-                json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512 } })
+                json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512, shasum } })
             } as unknown as Response);
             jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE));
             jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
@@ -374,7 +378,8 @@ describe("Test fix lockfile integrity", () => {
 
             const result: FixLockFileResult = await fixLockFile("fileLocation");
 
-            expect(result).toEqual(FixLockFileResult.FILE_FIXED);
+            expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
             expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Unable to verify"));
         });
 
