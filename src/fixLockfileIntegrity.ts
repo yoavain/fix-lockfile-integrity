@@ -13,6 +13,7 @@ const MODE_MODULES_PREFIX: string = "node_modules/";
 const ALIAS_PREFIX: string = "npm:";
 const SHA1_PREFIX: string = "sha1-";
 const SHA512_PREFIX: string = "sha512-";
+const UNVERIFIABLE_PREFIXES: Array<string> = ["sha384-", "sha256-"]; // stronger than sha1, and the registry does not return them
 
 
 // Prettier config
@@ -73,6 +74,15 @@ const isSameSha512 = (oldIntegrity: string, newIntegrity: string): boolean => {
     const oldHashes: Array<string> = getHashes(oldIntegrity, SHA512_PREFIX);
     const newHashes: Array<string> = getHashes(newIntegrity, SHA512_PREFIX);
     return oldHashes.length === 0 || oldHashes.some((hash: string) => newHashes.includes(hash));
+};
+
+/**
+ * Checks if a fix would drop a strong hash that nothing verified. A sha512 is stronger, so an entry with a sha512 does not need the check
+ *
+ * @param integrity     integrity from the lock file
+ */
+const hasUnverifiableHash = (integrity: string): boolean => {
+    return getHashes(integrity, SHA512_PREFIX).length === 0 && UNVERIFIABLE_PREFIXES.some((prefix: string) => getHashes(integrity, prefix).length > 0);
 };
 
 const decodeCredential = (value: string): string => {
@@ -149,6 +159,10 @@ export const getIntegrity = async (
     }
 
     if (oldIntegrity) {
+        // First the sha512, because a response without a shasum can still contradict it
+        if (!isSameSha512(oldIntegrity, integrity)) {
+            throw new IntegrityMismatchError(url, "sha512");
+        }
         const shasum: unknown = body.dist.shasum;
         if (typeof shasum !== "string" || !shasum) {
             logger.warn(`${pc.red("Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
@@ -157,8 +171,9 @@ export const getIntegrity = async (
         if (!isSameSha1(oldIntegrity, shasum)) {
             throw new IntegrityMismatchError(url, "sha1");
         }
-        if (!isSameSha512(oldIntegrity, integrity)) {
-            throw new IntegrityMismatchError(url, "sha512");
+        if (hasUnverifiableHash(oldIntegrity)) {
+            logger.warn(`${pc.red("Unable to verify the sha384 or sha256 of the lock file. The API response holds only sha1 and sha512:")} ${pc.blue(url.toString())}`);
+            return undefined;
         }
     }
     return integrity;
@@ -238,7 +253,8 @@ const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate
 
 /**
  * Asks all the candidates of a sha1, and returns the integrity from the first registry that verifies the sha1.
- * A mismatch can mean a tampered package. Therefore it is an error, even when another registry verifies the sha1
+ * A mismatch can mean a tampered package. Therefore it is an error, even when another registry verifies the sha1.
+ * When the registries return different sha512 values, the tool cannot know which one is correct, and returns no integrity
  *
  * @param oldIntegrity      sha1 integrity from the lock file
  * @param candidates        candidates for the sha1
@@ -246,9 +262,14 @@ const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate
 const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<Candidate>): Promise<{ newIntegrity?: string, isMismatch: boolean }> => {
     let newIntegrity: string | undefined;
     let isMismatch: boolean = false;
+    let isConflict: boolean = false;
     for (const { registry, packageName, packageVersion } of candidates) {
         try {
             const integrity: string | undefined = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
+            if (newIntegrity && integrity && !isSameSha512(newIntegrity, integrity)) {
+                isConflict = true;
+                logger.error(`${pc.red("The registries hold different sha512 values for the same sha1:")} ${pc.blue(`${packageName}@${packageVersion}`)}`);
+            }
             newIntegrity ??= integrity;
         }
         catch (error) {
@@ -259,7 +280,7 @@ const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<
             logger.error(pc.red(error.message));
         }
     }
-    return { newIntegrity, isMismatch };
+    return isConflict ? { isMismatch: true } : { newIntegrity, isMismatch };
 };
 
 export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFileResult> => {

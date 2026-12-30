@@ -10,6 +10,15 @@ import pc from "picocolors";
 
 const MODULE_NAME: string = "fix-lockfile";
 
+/**
+ * Hides the credentials of a registry. The value comes from the user and can be an invalid URL, so the function does not parse it
+ *
+ * @param registry      registry URL or hostname
+ */
+const redactCredentials = (registry: unknown): string => String(registry).replace(/^([a-z][a-z0-9+.-]*:\/\/)?.*@/is, "$1***@");
+
+const redactRegistries = (key: string, value: unknown): unknown => (key === "registries" && Array.isArray(value) ? value.map(redactCredentials) : value);
+
 const withLogging = (loader: LoaderSync): LoaderSync => (filepath, content) => {
     logger.verbose(`Reading configuration from ${pc.magenta(filepath)}`);
     return loader(filepath, content);
@@ -45,7 +54,7 @@ export const getConfig = async (overrideConfigPath?: string): Promise<FixLockFil
         lilconfigResult = await explorer.search(path.resolve("./"));
     }
     if (lilconfigResult?.config) {
-        logger.verbose(`Configuration read:\n${pc.magenta(JSON.stringify(lilconfigResult.config, null, 2))}`);
+        logger.verbose(`Configuration read:\n${pc.magenta(JSON.stringify(lilconfigResult.config, redactRegistries, 2))}`);
     }
     const prettierConfig: prettier.Options = {
         ...defaultPrettierOptions,
@@ -66,7 +75,7 @@ export const getConfig = async (overrideConfigPath?: string): Promise<FixLockFil
                     return new URL(`https://${registry}`);
                 }
                 catch (e) {
-                    logger.warn(`Invalid registry URL in configuration: ${pc.red(registry)}`);
+                    logger.warn(`Invalid registry URL in configuration: ${pc.red(redactCredentials(registry))}`);
                 }
             }
         }).filter(Boolean),

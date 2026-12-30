@@ -1,5 +1,7 @@
 import type { FixLockFileIntegrityConfig } from "../src";
 import { defaultFixLockFileIntegrityConfig, defaultPrettierOptions, getConfig, setVerbose } from "../src";
+import fs from "fs";
+import os from "os";
 import path from "path";
 
 describe("Test config", () => {
@@ -112,5 +114,29 @@ describe("Test config", () => {
         });
         expect(console.warn).toHaveBeenCalledTimes(1);
         expect(console.warn).toHaveBeenCalledWith("Invalid registry URL in configuration: invalid[::]Url");
+    });
+
+    it.each([
+        ["URL", "https://user:secret@registry.company.com", "https://***@registry.company.com"],
+        ["URL without a password", "https://secret@registry.company.com", "https://***@registry.company.com"],
+        ["hostname", "user:secret@registry.company.com", "***@registry.company.com"],
+        ["invalid URL", "https://user:sec/ret@invalid[::]Url", "https://***@invalid[::]Url"]
+    ])("Should not log the credentials of a registry - %s", async (_description, registry, expectedText) => {
+        const dir: string = fs.mkdtempSync(path.join(os.tmpdir(), "fix-lockfile-config-"));
+        const configPath: string = path.join(dir, ".fix-lockfile.json");
+        fs.writeFileSync(configPath, JSON.stringify({ registries: [registry] }));
+        setVerbose(true);
+
+        try {
+            await getConfig(configPath);
+        }
+        finally {
+            setVerbose(false);
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+
+        const loggedText: string = [console.info, console.warn].flatMap((log) => jest.mocked(log).mock.calls.flat()).join("\n");
+        expect(loggedText).toContain(expectedText);
+        expect(loggedText).not.toMatch(/secret|sec\/ret/);
     });
 });
