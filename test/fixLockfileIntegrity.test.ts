@@ -486,6 +486,33 @@ describe("Test fix lockfile integrity", () => {
             expect(jest.mocked(global.fetch).mock.calls.map(([url]) => String(url))).toEqual([`https://registry.npmjs.org/packageName/${expectedVersion}`]);
         });
 
+        it("Should not send a request to a registry that is not in the configuration", async () => {
+            const jsonString = JSON.stringify(LOCKFILE_V1_PRIV_REG_SIMPLE_NAME_PACKAGE);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
+            expect(global.fetch).not.toHaveBeenCalled();
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
+        });
+
+        it("Should not report an unexpected error as a mismatch", async () => {
+            const unexpectedError = new Error("Unexpected error");
+            jest.mocked(global.fetch).mockResolvedValue({
+                get status() {
+                    throw unexpectedError;
+                }
+            } as unknown as Response);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            await expect(fixLockFile("fileLocation")).rejects.toBe(unexpectedError);
+
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
+        });
+
         it("Should skip null values in the lock file", async () => {
             const lockFile = { packages: { "": { name: "demo", license: null }, ...LOCKFILE_V2_SIMPLE_PACKAGE } };
             const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
