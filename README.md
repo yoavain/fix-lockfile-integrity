@@ -17,6 +17,7 @@
 
 ## Features
 - Reverts all `sha1` back to `sha512` which is more secure
+- Verifies the old `sha1` against the registry, and skips a package unless they match. A mismatch also fails the run, after the tool handles all the lock files
 - Works with both package-lock.json and npm-shrinkwrap.json
 - Works with lockfile version 1, 2 & 3
 - Finds monorepo workspace folders automatically (npm, yarn, lerna), or works on configured paths
@@ -170,6 +171,7 @@ Notes:
 - `includePaths` holds folders. It does not accept glob patterns, for example `packages/*`.
 - A folder in `includePaths` without a lock file fails the run. A detected workspace folder always holds one.
 - The paths resolve against the folder that you run the tool from.
+- A registry in `registries` without a scheme uses `https://`. For a registry that supports only HTTP, write `http://` in front of the hostname.
 - pnpm and yarn write `pnpm-lock.yaml` and `yarn.lock`. This tool does not fix those files.
 
 ### Configuration options

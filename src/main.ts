@@ -1,5 +1,5 @@
-import type { CliOptions, FixLockFileIntegrityConfig, FixLockFileResult } from "./types";
-import { isError } from "./types";
+import type { CliOptions, FixLockFileIntegrityConfig } from "./types";
+import { FixLockFileResult, isError } from "./types";
 import { getConfig } from "./config";
 import { fixLockFile } from "./fixLockfileIntegrity";
 import { logger, setQuiet, setVerbose } from "./logger";
@@ -57,13 +57,19 @@ export const main = async () => {
         }
     }
 
+    // A mismatch does not stop the run, so that the tool handles all the files before it fails
+    const mismatchedFiles: Array<string> = [];
+
     // Handle explicit files (throw on error)
     let lockFileIndex = 0;
     for (const lockFile of explicitFilesLocations) {
         logger.verbose(`Started handling ${pc.blue(lockFile)}`);
         const fixLockFileResult: FixLockFileResult = await fixLockFile(lockFile);
         logger.verbose(`Finished handling ${pc.blue(lockFile)}`);
-        if (isError(fixLockFileResult)) {
+        if (fixLockFileResult === FixLockFileResult.INTEGRITY_MISMATCH_ERROR) {
+            mismatchedFiles.push(lockFile);
+        }
+        else if (isError(fixLockFileResult)) {
             throw new Error(fixLockFileResult);
         }
 
@@ -81,7 +87,11 @@ export const main = async () => {
             logger.verbose(`Started handling ${pc.blue(lockFile)}`);
             const fixLockFileResult: FixLockFileResult = await fixLockFile(lockFile);
             logger.verbose(`Finished handling ${pc.blue(lockFile)}`);
-            if (!isError(fixLockFileResult)) {
+            if (fixLockFileResult === FixLockFileResult.INTEGRITY_MISMATCH_ERROR) {
+                mismatchedFiles.push(lockFile);
+                anyFileHandled = true;
+            }
+            else if (!isError(fixLockFileResult)) {
                 anyFileHandled = true;
             }
         }
@@ -91,5 +101,9 @@ export const main = async () => {
         if (!anyFileHandled) {
             throw new Error(`Failed to handle any lock file in ${lookupPath}`);
         }
+    }
+
+    if (mismatchedFiles.length > 0) {
+        throw new Error(`Integrity mismatch in ${mismatchedFiles.join(", ")}`);
     }
 };

@@ -7,6 +7,7 @@ jest.setTimeout(30000);
 
 const SHA512 = "sha512-longHash";
 const SHA1 = "sha1-shortHash";
+const SHASUM = Buffer.from("shortHash", "base64").toString("hex");
 
 const LOCKFILE_WITH_SHA1 = {
     packageName: {
@@ -22,7 +23,7 @@ describe("Integration test - fixLockFile", () => {
     beforeEach(() => {
         jest.spyOn(global, "fetch").mockResolvedValue({
             status: 200,
-            json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512 } })
+            json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512, shasum: SHASUM } })
         } as unknown as Response);
         tempFilePath = path.join(os.tmpdir(), `test-package-lock-${Date.now()}.json`);
     });

@@ -22,6 +22,7 @@ export enum FixLockFileResult {
     FILE_NOT_FOUND_ERROR = "FileNotFoundError",
     FILE_WRITE_ERROR = "FileWriteError",
     FILE_PARSE_ERROR = "FileParseError",
+    INTEGRITY_MISMATCH_ERROR = "IntegrityMismatchError",
     FILE_NOT_CHANGED = "FileNotChanged",
     FILE_FIXED = "FileFixed"
 }

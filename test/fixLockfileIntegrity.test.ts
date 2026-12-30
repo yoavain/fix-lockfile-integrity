@@ -1,10 +1,12 @@
 import fs from "fs";
 import { fixLockFile, FixLockFileResult, formHashApiUrl, getIntegrity, logger, parseRegistryWithPath } from "../src";
+import { setRegistriesConfiguration } from "../src/registries";
 
 const fsPromises = fs.promises;
 
 const SHA512: string = "sha512-longHash";
 const SHA1: string = "sha1-shortHash";
+const SHASUM: string = Buffer.from("shortHash", "base64").toString("hex"); // the registry holds the same SHA1 in hex
 
 const LOCKFILE_V1_SIMPLE_PACKAGE = {
     packageName: {
@@ -194,7 +196,7 @@ describe("Test fix lockfile integrity", () => {
         beforeEach(() => {
             jest.spyOn(global, "fetch").mockResolvedValue({
                 status: 200,
-                json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512 } })
+                json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512, shasum: SHASUM } })
             } as unknown as Response);
 
             jest.spyOn(console, "info").mockImplementation(() => {});
@@ -343,6 +345,172 @@ describe("Test fix lockfile integrity", () => {
 
             const requestedHosts = jest.mocked(global.fetch).mock.calls.map(([url]) => (url as URL).host);
             expect(requestedHosts).toEqual(["registry.npmjs.org"]);
+        });
+
+        it("Should not fix an entry when its SHA1 does not match the registry", async () => {
+            jest.mocked(global.fetch).mockResolvedValue({
+                status: 200,
+                json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512, shasum: "0".repeat(40) } })
+            } as unknown as Response);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            jest.spyOn(logger, "error").mockImplementation(() => {});
+            jest.spyOn(logger, "info").mockImplementation(() => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.INTEGRITY_MISMATCH_ERROR);
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
+            expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("does not match"));
+            expect(logger.error).toHaveBeenCalledWith(expect.stringContaining("Skipped 1 entry"));
+            expect(logger.info).not.toHaveBeenCalled();
+        });
+
+        it("Should fix the other entries when one SHA1 does not match the registry", async () => {
+            const badSha1: string = "sha1-otherHash";
+            const lockFile = {
+                ...LOCKFILE_V2_SIMPLE_PACKAGE,
+                "node_modules/other": { version: "1.0.0", resolved: "https://registry.npmjs.org/other/-/other-1.0.0.tgz", integrity: badSha1 }
+            };
+            const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.INTEGRITY_MISMATCH_ERROR);
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(SHA1, SHA512), "utf8");
+        });
+
+        it.each([
+            ["first registry returns no SHA1", undefined, false, FixLockFileResult.FILE_FIXED],
+            ["first registry returns another SHA1", "0".repeat(40), false, FixLockFileResult.INTEGRITY_MISMATCH_ERROR],
+            ["last registry returns another SHA1", "0".repeat(40), true, FixLockFileResult.INTEGRITY_MISMATCH_ERROR]
+        ])("Should ask all the registries of the same SHA1 - %s", async (_description, shasum, isMirrorLast, expectedResult) => {
+            const entry = (host: string) => ({ version: "1.0.0", resolved: `https://${host}/packageName/-/packageName-1.0.0.tgz`, integrity: SHA1 });
+            const hosts: Array<string> = ["mirror.company.com", "registry.npmjs.org"];
+            if (isMirrorLast) {
+                hosts.reverse();
+            }
+            const lockFile = { "node_modules/packageName": entry(hosts[0]), "node_modules/a/node_modules/packageName": entry(hosts[1]) };
+            const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
+            jest.mocked(global.fetch).mockImplementation(async (url) => ({
+                status: 200,
+                json: async () => ({ dist: { integrity: SHA512, shasum: (url as URL).host === "mirror.company.com" ? shasum : SHASUM } })
+            }) as unknown as Response);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            setRegistriesConfiguration(false, [new URL("https://mirror.company.com")]);
+
+            let result: FixLockFileResult;
+            try {
+                result = await fixLockFile("fileLocation");
+            }
+            finally {
+                setRegistriesConfiguration(false);
+            }
+
+            expect(result).toEqual(expectedResult);
+            expect(console.error).toHaveBeenCalledTimes(expectedResult === FixLockFileResult.FILE_FIXED ? 0 : 1);
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(new RegExp(SHA1, "g"), SHA512), "utf8");
+        });
+
+        it.each([
+            ["no SHA1", undefined],
+            ["an empty SHA1", ""],
+            ["a SHA1 that is not a string", 123]
+        ])("Should not fix an entry when the registry returns %s", async (_description, shasum) => {
+            jest.mocked(global.fetch).mockResolvedValue({
+                status: 200,
+                json: jest.fn().mockResolvedValue({ dist: { integrity: SHA512, shasum } })
+            } as unknown as Response);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            jest.spyOn(logger, "warn").mockImplementation(() => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
+            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Unable to verify"));
+            expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("Skipped 1 entry"));
+            expect(console.info).not.toHaveBeenCalled();
+        });
+
+        it("Should request the hash over HTTPS when npmjs is resolved over HTTP", async () => {
+            const jsonString = JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE, null, 2).replace("https://", "http://") + "\n";
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            jest.spyOn(logger, "warn").mockImplementation(() => {});
+
+            await fixLockFile("fileLocation");
+
+            expect(global.fetch).toHaveBeenCalledWith(new URL("https://registry.npmjs.org/packageName/1.0.0"), expect.anything());
+            expect(logger.warn).not.toHaveBeenCalled();
+            expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(SHA1, SHA512), "utf8");
+        });
+
+        it("Should keep HTTP for another registry and warn once", async () => {
+            const entry = (name: string, integrity: string) => ({ version: "1.0.0", resolved: `http://registry.company.com/${name}/-/${name}-1.0.0.tgz`, integrity });
+            const lockFile = { "node_modules/a": entry("a", SHA1), "node_modules/b": entry("b", "sha1-otherHash") };
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(lockFile));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            jest.spyOn(logger, "warn").mockImplementation(() => {});
+            setRegistriesConfiguration(false, [new URL("http://registry.company.com")]);
+
+            try {
+                await fixLockFile("fileLocation");
+            }
+            finally {
+                setRegistriesConfiguration(false);
+            }
+
+            expect(global.fetch).toHaveBeenCalledWith(new URL("http://registry.company.com/a/1.0.0"), expect.anything());
+            expect(global.fetch).toHaveBeenCalledWith(new URL("http://registry.company.com/b/1.0.0"), expect.anything());
+            const httpWarnings = jest.mocked(logger.warn).mock.calls.filter(([message]) => String(message).includes("insecure HTTP"));
+            expect(httpWarnings).toHaveLength(1);
+        });
+
+        it.each([
+            ["path", "../evil/1.0.0", "..%2Fevil%2F1.0.0"],
+            ["alias path", "npm:packageName@../evil/1.0.0", "..%2Fevil%2F1.0.0"],
+            ["query", "1.0.0?a=b", "1.0.0%3Fa%3Db"],
+            ["fragment", "1.0.0#a", "1.0.0%23a"]
+        ])("Should not look up another package - crafted version with a %s", async (_description, version, expectedVersion) => {
+            const lockFile = { packageName: { ...LOCKFILE_V1_SIMPLE_PACKAGE.packageName, version } };
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(lockFile));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            await fixLockFile("fileLocation");
+
+            expect(jest.mocked(global.fetch).mock.calls.map(([url]) => String(url))).toEqual([`https://registry.npmjs.org/packageName/${expectedVersion}`]);
+        });
+
+        it("Should not send a request to a registry that is not in the configuration", async () => {
+            const jsonString = JSON.stringify(LOCKFILE_V1_PRIV_REG_SIMPLE_NAME_PACKAGE);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(FixLockFileResult.FILE_NOT_CHANGED);
+            expect(global.fetch).not.toHaveBeenCalled();
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
+        });
+
+        it("Should not report an unexpected error as a mismatch", async () => {
+            const unexpectedError = new Error("Unexpected error");
+            jest.mocked(global.fetch).mockResolvedValue({
+                get status() {
+                    throw unexpectedError;
+                }
+            } as unknown as Response);
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(JSON.stringify(LOCKFILE_V2_SIMPLE_PACKAGE));
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            await expect(fixLockFile("fileLocation")).rejects.toBe(unexpectedError);
+
+            expect(fsPromises.writeFile).not.toHaveBeenCalled();
         });
 
         it("Should skip null values in the lock file", async () => {
