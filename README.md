@@ -17,7 +17,7 @@
 
 ## Features
 - Reverts all `sha1` back to `sha512` which is more secure
-- Verifies the old `sha1` against the registry, and skips a package unless they match. A mismatch also fails the run, after the tool handles all the lock files
+- Verifies the old hash against the registry before it writes a new one. See [Verification](#verification)
 - Works with both package-lock.json and npm-shrinkwrap.json
 - Works with lockfile version 1, 2 & 3
 - Finds monorepo workspace folders automatically (npm, yarn, lerna), or works on configured paths
@@ -185,6 +185,24 @@ Notes:
 - prettier:          Overriding prettier config in case needed
 ```
 
+## Verification
+
+The tool replaces a `sha1` only when the registry returns the same `sha1` for the package.
+
+| Case | Lock file entry | Exit code |
+|---|---|---|
+| The `sha1` matches | Fixed | 0 |
+| The `sha1`, or an existing `sha512`, differs from the registry | Not changed, with an error | 1 |
+| Two registries return a different `sha512` for the same `sha1` | Not changed, with an error | 1 |
+| The registry returns no `sha1` (`shasum`), or the request fails | Not changed, with a warning | 0 |
+| The entry holds a `sha384` or a `sha256`, and no `sha512` | Not changed, with a warning | 0 |
+
+When one entry fails, the tool still fixes the other entries and handles all the lock files. `--quiet` hides the warnings, but not the errors.
+
+When two entries share a `sha1` and only one of their registries returns another `sha1`, the tool fixes both entries and exits with code 1.
+
+A `resolved` URL can hold a username and a password. The tool sends them to the registry over HTTPS only.
+
 ## Automation
 
 If you want to make sure to avoid those `sha1` in your files and avoid unnecessary changes in PRs, you should do one of the following:
@@ -196,6 +214,8 @@ This way it will run after each time you run `npm install`
     "postinstall": "fix-lockfile package-lock.json"
 }
 ```
+A [mismatch](#verification) makes this script fail, and then `npm install` fails too.
+
 In a monorepo, use `fix-lockfile` without a file name. A file name turns the workspace detection off.
 
 #### 2) pre-commit hook
