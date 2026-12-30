@@ -6,11 +6,12 @@ import { detectJsonStyle } from "./jsonUtils";
 import { logger } from "./logger";
 import pc from "picocolors";
 import { FixLockFileResult } from "./types";
-import { isRegistrySupported } from "./registries";
+import { isRegistrySupported, upgradeToHttps } from "./registries";
 
 const MAX_CONCURRENT_PROMISES: number = 4;
 const MODE_MODULES_PREFIX: string = "node_modules/";
 const ALIAS_PREFIX: string = "npm:";
+const SHA1_PREFIX: string = "sha1-";
 
 
 // Prettier config
@@ -19,12 +20,26 @@ const prettierInitialConfig: prettier.Options = {
     printWidth: 0 // to always have new lines
 };
 
-type NPMJS_METADATA_PARTIAL = { dist: { integrity: string } };
+type NPMJS_METADATA_PARTIAL = { dist: { integrity: string, shasum?: string } };
 
 export const formHashApiUrl = (registry: URL, packageName: string, packageVersion: string) => {
-    // The lock file controls the name. The "./" prefix keeps a name such as "//host" or "https://host" from replacing the registry host
-    const integrityUrlPath: string = `./${packageName}/${packageVersion}`;
+    // The lock file controls the name and the version.
+    // The "./" prefix keeps a name such as "//host" or "https://host" from replacing the registry host.
+    // The encoding keeps a version such as "../other/1.0.0" from selecting another package
+    const integrityUrlPath: string = `./${packageName}/${encodeURIComponent(packageVersion)}`;
     return new URL(integrityUrlPath, registry);
+};
+
+/**
+ * Checks a sha1 integrity (base64) against the shasum of the registry (hex)
+ *
+ * @param integrity     integrity from the lock file. It can hold more than one hash, separated by whitespace
+ * @param shasum        shasum from the registry
+ */
+const isSameSha1 = (integrity: string, shasum: string): boolean => {
+    return integrity.split(/\s+/)
+        .filter((hash: string) => hash.startsWith(SHA1_PREFIX))
+        .some((hash: string) => Buffer.from(hash.substring(SHA1_PREFIX.length), "base64").toString("hex") === shasum.toLowerCase());
 };
 
 /**
@@ -33,11 +48,13 @@ export const formHashApiUrl = (registry: URL, packageName: string, packageVersio
  * @param registry          registry
  * @param packageName       package name
  * @param packageVersion    package version
+ * @param oldIntegrity      sha1 integrity from the lock file. When given, the registry must hold the same sha1
  */
 export const getIntegrity = async (
     registry: URL,
     packageName: string,
-    packageVersion: string
+    packageVersion: string,
+    oldIntegrity?: string
 ): Promise<string | undefined> => {
     const url: URL = formHashApiUrl(registry, packageName, packageVersion);
     let response: globalThis.Response;
@@ -68,6 +85,17 @@ export const getIntegrity = async (
     if (!integrity?.startsWith("sha512")) {
         logger.warn(`${pc.red("Unable to retrieve sha512 from API response:")} ${pc.blue(url.toString())}`);
         return undefined;
+    }
+
+    if (oldIntegrity) {
+        const shasum: string | undefined = body.dist.shasum;
+        if (!shasum) {
+            logger.warn(`${pc.red("Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
+        }
+        else if (!isSameSha1(oldIntegrity, shasum)) {
+            logger.warn(`${pc.red("Skipping. The sha1 of the lock file does not match the registry:")} ${pc.blue(url.toString())}`);
+            return undefined;
+        }
     }
     return integrity;
 };
@@ -140,6 +168,7 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
     const limit = pLimit(MAX_CONCURRENT_PROMISES);
     let promises: Array<Promise<void>> = [];
     let hashesFound: Set<string> = new Set<string>();
+    const insecureHosts: Set<string> = new Set<string>();
     traverse(lockFile).forEach(function(node) {
         let resolvedUrl: URL;
         // A workspace link entry holds a relative path in "resolved" and holds no integrity.
@@ -154,13 +183,17 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
         }
         if (node && node.version && resolvedUrl && node.integrity?.startsWith("sha1-") && isRegistrySupported(resolvedUrl)) {
             const { packageName, packageVersion } = parsePackage(this.key, node);
-            const registry: URL = parseRegistryWithPath(resolvedUrl, packageName);
+            const registry: URL = upgradeToHttps(parseRegistryWithPath(resolvedUrl, packageName));
+            if (registry.protocol === "http:" && !insecureHosts.has(registry.host)) {
+                insecureHosts.add(registry.host);
+                logger.warn(`${pc.red("Fetching integrity over insecure HTTP from registry:")} ${pc.blue(registry.host)}`);
+            }
             const oldIntegrity: string = node.integrity;
 
             if (!hashesFound.has(oldIntegrity)) {
                 hashesFound.add(oldIntegrity);
                 promises.push(limit(async () => {
-                    const newIntegrity = await getIntegrity(registry, packageName, packageVersion);
+                    const newIntegrity = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
                     if (newIntegrity) {
                         integrityPairsMap[oldIntegrity] = newIntegrity;
                     }

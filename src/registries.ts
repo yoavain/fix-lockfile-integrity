@@ -17,3 +17,19 @@ export const isRegistrySupported = (url: URL): boolean => {
     }
     return allRegistries || registriesHostNames.has(url.hostname);
 };
+
+/**
+ * Returns the HTTPS URL of the npmjs registry. An old lock file can hold an "http://" URL, and the hash must not come over plain HTTP.
+ * Another registry stays as is, because it may not support HTTPS
+ *
+ * @param url       registry URL
+ */
+export const upgradeToHttps = (url: URL): URL => {
+    if (url.hostname !== NPMJS_REGISTRY_URL.hostname) {
+        return url;
+    }
+    const secureUrl: URL = new URL(url.href);
+    secureUrl.protocol = "https:";
+    secureUrl.port = "";
+    return secureUrl;
+};

@@ -1,4 +1,16 @@
-import { isRegistrySupported, NPMJS_REGISTRY_URL, setRegistriesConfiguration } from "../src/registries";
+import { isRegistrySupported, NPMJS_REGISTRY_URL, setRegistriesConfiguration, upgradeToHttps } from "../src/registries";
+
+describe("Test upgrade to HTTPS", () => {
+    it.each([
+        ["http://registry.npmjs.org/", "https://registry.npmjs.org/"],
+        ["http://registry.npmjs.org:8080/", "https://registry.npmjs.org/"],
+        ["https://registry.npmjs.org/", "https://registry.npmjs.org/"],
+        ["http://registry.npmjs.org//evil.example/", "https://registry.npmjs.org//evil.example/"],
+        ["http://registry.company.com/npm/", "http://registry.company.com/npm/"]
+    ])("Should map %s to %s", (url, expectedUrl) => {
+        expect(upgradeToHttps(new URL(url)).toString()).toEqual(expectedUrl);
+    });
+});
 
 describe("Test registries configuration", () => {
     afterEach(() => {
