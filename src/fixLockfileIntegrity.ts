@@ -12,6 +12,9 @@ const MAX_CONCURRENT_PROMISES: number = 4;
 const MODE_MODULES_PREFIX: string = "node_modules/";
 const ALIAS_PREFIX: string = "npm:";
 const SHA1_PREFIX: string = "sha1-";
+const SHA512_PREFIX: string = "sha512-";
+const SINGLE_SHA512: RegExp = /^sha512-[A-Za-z0-9+/]+={0,2}$/;
+const UNVERIFIABLE_PREFIXES: Array<string> = ["sha384-", "sha256-"]; // stronger than sha1, and the registry does not return them
 
 
 // Prettier config
@@ -34,22 +37,80 @@ export const formHashApiUrl = (registry: URL, packageName: string, packageVersio
 };
 
 export class IntegrityMismatchError extends Error {
-    constructor(url: URL) {
-        super(`The sha1 of the lock file does not match the registry: ${url.toString()}`);
+    constructor(url: URL, algorithm: "sha1" | "sha512") {
+        super(`The ${algorithm} of the lock file does not match the registry: ${url.toString()}`);
         this.name = "IntegrityMismatchError";
     }
 }
 
 /**
+ * Returns the base64 hashes of one algorithm
+ *
+ * @param integrity     integrity value. It can hold more than one hash, separated by whitespace. A hash can end with "?" and options
+ * @param prefix        prefix of the algorithm
+ */
+const getHashes = (integrity: string, prefix: string): Array<string> => {
+    return integrity.split(/\s+/)
+        .filter((hash: string) => hash.startsWith(prefix))
+        .map((hash: string) => hash.substring(prefix.length).split("?")[0]);
+};
+
+/**
  * Checks a sha1 integrity (base64) against the shasum of the registry (hex)
  *
- * @param integrity     integrity from the lock file. It can hold more than one hash, separated by whitespace
+ * @param integrity     integrity from the lock file
  * @param shasum        shasum from the registry
  */
 const isSameSha1 = (integrity: string, shasum: string): boolean => {
-    return integrity.split(/\s+/)
-        .filter((hash: string) => hash.startsWith(SHA1_PREFIX))
-        .some((hash: string) => Buffer.from(hash.substring(SHA1_PREFIX.length), "base64").toString("hex") === shasum.toLowerCase());
+    return getHashes(integrity, SHA1_PREFIX).some((hash: string) => Buffer.from(hash, "base64").toString("hex") === shasum.toLowerCase());
+};
+
+/**
+ * Checks that the registry does not contradict a sha512 of the lock file. An integrity without a sha512 has nothing to contradict
+ *
+ * @param oldIntegrity      integrity from the lock file
+ * @param newIntegrity      integrity from the registry
+ */
+const isSameSha512 = (oldIntegrity: string, newIntegrity: string): boolean => {
+    const oldHashes: Array<string> = getHashes(oldIntegrity, SHA512_PREFIX);
+    const newHashes: Array<string> = getHashes(newIntegrity, SHA512_PREFIX);
+    return oldHashes.length === 0 || oldHashes.some((hash: string) => newHashes.includes(hash));
+};
+
+/**
+ * Checks if a fix would drop a strong hash that nothing verified. A sha512 is stronger, so an entry with a sha512 does not need the check
+ *
+ * @param integrity     integrity from the lock file
+ */
+const hasUnverifiableHash = (integrity: string): boolean => {
+    return getHashes(integrity, SHA512_PREFIX).length === 0 && UNVERIFIABLE_PREFIXES.some((prefix: string) => getHashes(integrity, prefix).length > 0);
+};
+
+const decodeCredential = (value: string): string => {
+    try {
+        return decodeURIComponent(value);
+    }
+    catch (e) {
+        return value;
+    }
+};
+
+/**
+ * Moves the credentials of a URL to a header. "fetch" rejects a URL that holds credentials, and a log line must not show them.
+ * The header is for HTTPS only, because HTTP would expose the credentials to the network
+ *
+ * @param url       URL that can hold a username and a password
+ */
+const extractCredentials = (url: URL): { url: URL, headers: Record<string, string> } => {
+    const cleanUrl: URL = new URL(url.href);
+    cleanUrl.username = "";
+    cleanUrl.password = "";
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (url.protocol === "https:" && (url.username || url.password)) {
+        const credentials: string = `${decodeCredential(url.username)}:${decodeCredential(url.password)}`;
+        headers.Authorization = `Basic ${Buffer.from(credentials).toString("base64")}`;
+    }
+    return { url: cleanUrl, headers };
 };
 
 /**
@@ -58,8 +119,8 @@ const isSameSha1 = (integrity: string, shasum: string): boolean => {
  * @param registry          registry
  * @param packageName       package name
  * @param packageVersion    package version
- * @param oldIntegrity      sha1 integrity from the lock file. When given, the registry must hold the same sha1
- * @throws IntegrityMismatchError when the registry holds another sha1
+ * @param oldIntegrity      sha1 integrity from the lock file. When given, the registry must hold the same sha1, and the same sha512 if there is one
+ * @throws IntegrityMismatchError when the registry holds another sha1 or sha512
  */
 export const getIntegrity = async (
     registry: URL,
@@ -67,10 +128,10 @@ export const getIntegrity = async (
     packageVersion: string,
     oldIntegrity?: string
 ): Promise<string | undefined> => {
-    const url: URL = formHashApiUrl(registry, packageName, packageVersion);
+    const { url, headers } = extractCredentials(formHashApiUrl(registry, packageName, packageVersion));
     let response: globalThis.Response;
     try {
-        response = await fetch(url, { headers: { Accept: "application/json" } });
+        response = await fetch(url, { headers });
     }
     catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -92,20 +153,29 @@ export const getIntegrity = async (
         return undefined;
     }
 
-    const integrity: string = body?.dist?.integrity;
-    if (!integrity?.startsWith("sha512")) {
+    // npm accepts a package that matches any sha512 of an entry. Therefore a second hash from the registry must not reach the lock file
+    const integrity: unknown = body?.dist?.integrity;
+    if (typeof integrity !== "string" || !SINGLE_SHA512.test(integrity)) {
         logger.warn(`${pc.red("Unable to retrieve sha512 from API response:")} ${pc.blue(url.toString())}`);
         return undefined;
     }
 
     if (oldIntegrity) {
+        // First the sha512, because a response without a shasum can still contradict it
+        if (!isSameSha512(oldIntegrity, integrity)) {
+            throw new IntegrityMismatchError(url, "sha512");
+        }
         const shasum: unknown = body.dist.shasum;
         if (typeof shasum !== "string" || !shasum) {
             logger.warn(`${pc.red("Unable to verify the sha1 of the lock file. The API response holds no shasum:")} ${pc.blue(url.toString())}`);
             return undefined;
         }
         if (!isSameSha1(oldIntegrity, shasum)) {
-            throw new IntegrityMismatchError(url);
+            throw new IntegrityMismatchError(url, "sha1");
+        }
+        if (hasUnverifiableHash(oldIntegrity)) {
+            logger.warn(`${pc.red("Unable to verify the sha384 or sha256 of the lock file. The API response holds only sha1 and sha512:")} ${pc.blue(url.toString())}`);
+            return undefined;
         }
     }
     return integrity;
@@ -137,7 +207,7 @@ export const parseRegistryWithPath = (url: URL, packageName: string): URL => {
     const registryUrl: URL = new URL(url.href);
     const index = registryUrl.pathname.indexOf(`/${packageName}/`);
     if (index === -1) {
-        throw new Error(`Package name "${packageName}" not found in registry URL: ${url.href}`);
+        throw new Error(`Package name "${packageName}" not found in registry URL: ${url.origin}${url.pathname}`);
     }
     registryUrl.pathname = registryUrl.pathname.substring(0, index + 1);
     return registryUrl;
@@ -162,7 +232,7 @@ const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate
             resolvedUrl = new URL(node.resolved);
         }
         catch (e) {
-            logger.warn(`${pc.red("Resolved URL")} ${pc.blue(node.resolved)} is not a valid URL`);
+            logger.warn(`${pc.red("Resolved URL of")} ${pc.blue(this.key)} is not a valid URL`);
             return;
         }
         if (!isRegistrySupported(resolvedUrl)) {
@@ -185,7 +255,8 @@ const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate
 
 /**
  * Asks all the candidates of a sha1, and returns the integrity from the first registry that verifies the sha1.
- * A mismatch can mean a tampered package. Therefore it is an error, even when another registry verifies the sha1
+ * A mismatch can mean a tampered package. Therefore it is an error, even when another registry verifies the sha1.
+ * When the registries return different sha512 values, the tool cannot know which one is correct, and returns no integrity
  *
  * @param oldIntegrity      sha1 integrity from the lock file
  * @param candidates        candidates for the sha1
@@ -193,9 +264,14 @@ const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate
 const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<Candidate>): Promise<{ newIntegrity?: string, isMismatch: boolean }> => {
     let newIntegrity: string | undefined;
     let isMismatch: boolean = false;
+    let isConflict: boolean = false;
     for (const { registry, packageName, packageVersion } of candidates) {
         try {
             const integrity: string | undefined = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
+            if (newIntegrity && integrity && newIntegrity !== integrity) {
+                isConflict = true;
+                logger.error(`${pc.red("The registries hold different sha512 values for the same sha1:")} ${pc.blue(`${packageName}@${packageVersion}`)}`);
+            }
             newIntegrity ??= integrity;
         }
         catch (error) {
@@ -206,7 +282,7 @@ const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<
             logger.error(pc.red(error.message));
         }
     }
-    return { newIntegrity, isMismatch };
+    return isConflict ? { isMismatch: true } : { newIntegrity, isMismatch };
 };
 
 export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFileResult> => {
