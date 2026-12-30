@@ -513,6 +513,99 @@ describe("Test fix lockfile integrity", () => {
             expect(fsPromises.writeFile).not.toHaveBeenCalled();
         });
 
+        describe("Credentials in the resolved URL", () => {
+            const lockFileWith = (resolved: string) => JSON.stringify({ "node_modules/packageName": { version: "1.0.0", resolved, integrity: SHA1 } }, null, 2) + "\n";
+            const loggedText = (): string => [console.info, console.warn, console.error].flatMap((log) => jest.mocked(log).mock.calls.flat()).join("\n");
+
+            beforeEach(() => {
+                jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+            });
+
+            afterEach(() => {
+                setRegistriesConfiguration(false);
+            });
+
+            it.each([
+                ["plain", "user:secret", "user:secret"],
+                ["encoded", "user%40company:se%3Acret", "user@company:se:cret"],
+                ["with an invalid encoding", "user:secret%", "user:secret%"]
+            ])("Should send credentials in a header over HTTPS - %s", async (_description, credentials, expectedCredentials) => {
+                const jsonString = lockFileWith(`https://${credentials}@registry.npmjs.org/packageName/-/packageName-1.0.0.tgz`);
+                jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+
+                const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+                expect(result).toEqual(FixLockFileResult.FILE_FIXED);
+                const [url, options] = jest.mocked(global.fetch).mock.calls[0];
+                expect(String(url)).toEqual("https://registry.npmjs.org/packageName/1.0.0");
+                expect(options.headers).toHaveProperty("Authorization", `Basic ${Buffer.from(expectedCredentials).toString("base64")}`);
+                expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(SHA1, SHA512), "utf8");
+            });
+
+            it("Should not send credentials over HTTP", async () => {
+                setRegistriesConfiguration(true);
+                jest.spyOn(fsPromises, "readFile").mockResolvedValue(lockFileWith("http://user:secret@registry.company.com/packageName/-/packageName-1.0.0.tgz"));
+
+                await fixLockFile("fileLocation");
+
+                const [url, options] = jest.mocked(global.fetch).mock.calls[0];
+                expect(String(url)).toEqual("http://registry.company.com/packageName/1.0.0");
+                expect(options.headers).not.toHaveProperty("Authorization");
+                expect(loggedText()).not.toContain("secret");
+            });
+
+            it.each([
+                ["a failed response", { status: 401 }],
+                ["a mismatch", { status: 200, json: async () => ({ dist: { integrity: SHA512, shasum: "0".repeat(40) } }) }],
+                ["a missing SHA1", { status: 200, json: async () => ({ dist: { integrity: SHA512 } }) }]
+            ])("Should not log credentials on %s", async (_description, response) => {
+                jest.mocked(global.fetch).mockResolvedValue(response as unknown as Response);
+                jest.spyOn(fsPromises, "readFile").mockResolvedValue(lockFileWith("https://user:secret@registry.npmjs.org/packageName/-/packageName-1.0.0.tgz"));
+
+                await fixLockFile("fileLocation");
+
+                expect(loggedText()).toContain("https://registry.npmjs.org/packageName/1.0.0");
+                expect(loggedText()).not.toContain("secret");
+            });
+
+            it("Should not log credentials of an invalid URL", async () => {
+                jest.spyOn(fsPromises, "readFile").mockResolvedValue(lockFileWith("//user:secret@registry.npmjs.org/packageName/-/packageName-1.0.0.tgz"));
+
+                await fixLockFile("fileLocation");
+
+                expect(loggedText()).toContain("node_modules/packageName");
+                expect(loggedText()).not.toContain("secret");
+            });
+
+            it("Should not expose credentials when the package name is not in the URL", () => {
+                const url = new URL("https://user:secret@registry.npmjs.org/other/-/other-1.0.0.tgz?token=secret");
+
+                expect(() => parseRegistryWithPath(url, "packageName")).toThrow(/registry URL: https:\/\/registry\.npmjs\.org\/other\/-\/other-1\.0\.0\.tgz$/);
+            });
+        });
+
+        it.each([
+            ["the same SHA512", `${SHA1} ${SHA512}`, FixLockFileResult.FILE_FIXED],
+            ["the same SHA512 with an option", `${SHA1}?a ${SHA512}?b`, FixLockFileResult.FILE_FIXED],
+            ["one matching SHA512 of two", `${SHA1} sha512-otherHash ${SHA512}`, FixLockFileResult.FILE_FIXED],
+            ["another SHA512", `${SHA1} sha512-otherHash`, FixLockFileResult.INTEGRITY_MISMATCH_ERROR]
+        ])("Should compare the SHA512 of an entry that also holds a SHA1 - %s", async (_description, integrity, expectedResult) => {
+            const jsonString = JSON.stringify({ "node_modules/packageName": { ...LOCKFILE_V2_SIMPLE_PACKAGE["node_modules/packageName"], integrity } }, null, 2) + "\n";
+            jest.spyOn(fsPromises, "readFile").mockResolvedValue(jsonString);
+            jest.spyOn(fsPromises, "writeFile").mockImplementation(async () => {});
+
+            const result: FixLockFileResult = await fixLockFile("fileLocation");
+
+            expect(result).toEqual(expectedResult);
+            if (expectedResult === FixLockFileResult.FILE_FIXED) {
+                expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(integrity, SHA512), "utf8");
+            }
+            else {
+                expect(fsPromises.writeFile).not.toHaveBeenCalled();
+                expect(console.error).toHaveBeenCalledWith(expect.stringContaining("The sha512 of the lock file does not match"));
+            }
+        });
+
         it("Should skip null values in the lock file", async () => {
             const lockFile = { packages: { "": { name: "demo", license: null }, ...LOCKFILE_V2_SIMPLE_PACKAGE } };
             const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
