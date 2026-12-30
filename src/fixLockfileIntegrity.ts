@@ -184,31 +184,29 @@ const collectCandidates = (lockFile: unknown): Map<string, Map<string, Candidate
 };
 
 /**
- * Asks the candidates of a sha1 one by one, until a registry verifies the sha1
+ * Asks all the candidates of a sha1, and returns the integrity from the first registry that verifies the sha1.
+ * A mismatch can mean a tampered package. Therefore it is an error, even when another registry verifies the sha1
  *
  * @param oldIntegrity      sha1 integrity from the lock file
  * @param candidates        candidates for the sha1
  */
 const findVerifiedIntegrity = async (oldIntegrity: string, candidates: Iterable<Candidate>): Promise<{ newIntegrity?: string, isMismatch: boolean }> => {
-    const mismatches: Array<string> = [];
+    let newIntegrity: string | undefined;
+    let isMismatch: boolean = false;
     for (const { registry, packageName, packageVersion } of candidates) {
         try {
-            const newIntegrity: string | undefined = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
-            if (newIntegrity) {
-                mismatches.forEach((message: string) => logger.warn(pc.red(message)));
-                return { newIntegrity, isMismatch: false };
-            }
+            const integrity: string | undefined = await getIntegrity(registry, packageName, packageVersion, oldIntegrity);
+            newIntegrity ??= integrity;
         }
         catch (error) {
             if (!(error instanceof IntegrityMismatchError)) {
                 throw error;
             }
-            mismatches.push(error.message);
+            isMismatch = true;
+            logger.error(pc.red(error.message));
         }
     }
-    // A mismatch can mean a tampered package. Therefore it is an error, and the quiet mode does not hide it
-    mismatches.forEach((message: string) => logger.error(pc.red(message)));
-    return { isMismatch: mismatches.length > 0 };
+    return { newIntegrity, isMismatch };
 };
 
 export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFileResult> => {
@@ -287,9 +285,13 @@ export const fixLockFile = async (lockFileLocation: string): Promise<FixLockFile
         const message: string = `${pc.red(`Skipped ${skippedCount} ${skippedCount > 1 ? "entries" : "entry"} with an unverified sha1 in lock file`)} ${pc.blue(lockFileLocation)}`;
         if (hasMismatch) {
             logger.error(message);
-            return FixLockFileResult.INTEGRITY_MISMATCH_ERROR;
         }
-        logger.warn(message);
+        else {
+            logger.warn(message);
+        }
+    }
+    if (hasMismatch) {
+        return FixLockFileResult.INTEGRITY_MISMATCH_ERROR;
     }
     return dirtyCount ? FixLockFileResult.FILE_FIXED : FixLockFileResult.FILE_NOT_CHANGED;
 };

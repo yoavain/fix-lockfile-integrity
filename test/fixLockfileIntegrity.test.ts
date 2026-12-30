@@ -383,11 +383,16 @@ describe("Test fix lockfile integrity", () => {
         });
 
         it.each([
-            ["returns no SHA1", undefined],
-            ["returns another SHA1", "0".repeat(40)]
-        ])("Should ask the next registry for the same SHA1 when the first registry %s", async (_description, shasum) => {
+            ["first registry returns no SHA1", undefined, false, FixLockFileResult.FILE_FIXED],
+            ["first registry returns another SHA1", "0".repeat(40), false, FixLockFileResult.INTEGRITY_MISMATCH_ERROR],
+            ["last registry returns another SHA1", "0".repeat(40), true, FixLockFileResult.INTEGRITY_MISMATCH_ERROR]
+        ])("Should ask all the registries of the same SHA1 - %s", async (_description, shasum, isMirrorLast, expectedResult) => {
             const entry = (host: string) => ({ version: "1.0.0", resolved: `https://${host}/packageName/-/packageName-1.0.0.tgz`, integrity: SHA1 });
-            const lockFile = { "node_modules/packageName": entry("mirror.company.com"), "node_modules/a/node_modules/packageName": entry("registry.npmjs.org") };
+            const hosts: Array<string> = ["mirror.company.com", "registry.npmjs.org"];
+            if (isMirrorLast) {
+                hosts.reverse();
+            }
+            const lockFile = { "node_modules/packageName": entry(hosts[0]), "node_modules/a/node_modules/packageName": entry(hosts[1]) };
             const jsonString = JSON.stringify(lockFile, null, 2) + "\n";
             jest.mocked(global.fetch).mockImplementation(async (url) => ({
                 status: 200,
@@ -405,7 +410,8 @@ describe("Test fix lockfile integrity", () => {
                 setRegistriesConfiguration(false);
             }
 
-            expect(result).toEqual(FixLockFileResult.FILE_FIXED);
+            expect(result).toEqual(expectedResult);
+            expect(console.error).toHaveBeenCalledTimes(expectedResult === FixLockFileResult.FILE_FIXED ? 0 : 1);
             expect(fsPromises.writeFile).toHaveBeenCalledWith("fileLocation", jsonString.replace(new RegExp(SHA1, "g"), SHA512), "utf8");
         });
 
